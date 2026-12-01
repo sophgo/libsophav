@@ -18,6 +18,7 @@ typedef struct convert_ctx_{
 
 int test_loop_times  = 1;
 int test_threads_num = 1;
+int md5_check_interval = 0;
 int src_h = 1080, src_w = 1920, dst_w = 1920, dst_h = 1080, dev_id = 0;
 bm_image_format_ext src_fmt = FORMAT_COMPRESSED, dst_fmt = FORMAT_YUV420P;
 char *src_name0 = "/opt/sophon/libsophon-current/bin/res/fbc/1920x1080_table_y.bin";
@@ -81,6 +82,24 @@ static void * fbd(void* arg) {
         exit(-1);
     }
 
+    int use_periodic_check = (md5 != NULL) && (md5_check_interval < loop_time);
+
+    int image_byte_size[4] = {0};
+    int byte_size = 0;
+    unsigned char* output_ptr = NULL;
+    void* out_ptr[4] = {NULL};
+    int md5_fail_cnt = 0;
+    int md5_check_cnt = 0;
+    if (use_periodic_check) {
+        bm_image_get_byte_size(dst, image_byte_size);
+        byte_size = image_byte_size[0] + image_byte_size[1] + image_byte_size[2] + image_byte_size[3];
+        output_ptr = (unsigned char *)malloc(byte_size);
+        out_ptr[0] = (void*)output_ptr;
+        out_ptr[1] = (void*)((unsigned char*)output_ptr + image_byte_size[0]);
+        out_ptr[2] = (void*)((unsigned char*)output_ptr + image_byte_size[0] + image_byte_size[1]);
+        out_ptr[3] = (void*)((unsigned char*)output_ptr + image_byte_size[0] + image_byte_size[1] + image_byte_size[2]);
+    }
+
     for(i = 0;i < loop_time; i++){
         gettimeofday(&tv_start, NULL);
 
@@ -101,22 +120,44 @@ static void * fbd(void* arg) {
         if(time_single>time_max){time_max = time_single;}
         if(time_single<time_min){time_min = time_single;}
         time_total = time_total + time_single;
+
+        if (use_periodic_check) {
+            int need_check = ((i + 1) % md5_check_interval == 0);
+            if (need_check) {
+                md5_check_cnt++;
+                bm_image_copy_device_to_host(dst, (void **)out_ptr);
+                if (md5_cmp(output_ptr, (unsigned char*)md5, byte_size) != 0) {
+                    md5_fail_cnt++;
+                    printf("thread_idx(%d) loop[%d] cmp error\n", ctx.i, i);
+                    if (md5_fail_cnt == 1)
+                        bm_write_bin(dst, "error_cmp.bin");
+                    ret = BM_ERR_FAILURE;
+                }
+            }
+        }
     }
     time_avg = time_total / loop_time;
     fps_actual = 1000000 / time_avg;
     pixel_per_sec = src_w * src_h * fps_actual/1024/1024;
 
-    if(md5 == NULL)
+    if (use_periodic_check) {
+        if (md5_fail_cnt == 0)
+            printf("thread_idx(%d) %d loops, %d md5 checks, all cmp success\n",
+                ctx.i, loop_time, md5_check_cnt);
+        else
+            printf("thread_idx(%d) %d loops, %d md5 checks, %d cmp failed\n",
+                ctx.i, loop_time, md5_check_cnt, md5_fail_cnt);
+        free(output_ptr);
+    } else if(md5 == NULL)
         bm_write_bin(dst, dst_name);
     else{
-        int image_byte_size[4] = {0};
         bm_image_get_byte_size(dst, image_byte_size);
-        int byte_size = image_byte_size[0] + image_byte_size[1] + image_byte_size[2] + image_byte_size[3];
-        unsigned char* output_ptr = (unsigned char *)malloc(byte_size);
-        void* out_ptr[4] = {(void*)output_ptr,
-                            (void*)((unsigned char*)output_ptr + image_byte_size[0]),
-                            (void*)((unsigned char*)output_ptr + image_byte_size[0] + image_byte_size[1]),
-                            (void*)((unsigned char*)output_ptr + image_byte_size[0] + image_byte_size[1] + image_byte_size[2])};
+        byte_size = image_byte_size[0] + image_byte_size[1] + image_byte_size[2] + image_byte_size[3];
+        output_ptr = (unsigned char *)malloc(byte_size);
+        out_ptr[0] = (void*)output_ptr;
+        out_ptr[1] = (void*)((unsigned char*)output_ptr + image_byte_size[0]);
+        out_ptr[2] = (void*)((unsigned char*)output_ptr + image_byte_size[0] + image_byte_size[1]);
+        out_ptr[3] = (void*)((unsigned char*)output_ptr + image_byte_size[0] + image_byte_size[1] + image_byte_size[2]);
         bm_image_copy_device_to_host(dst, (void **)out_ptr);
         if(md5_cmp(output_ptr, (unsigned char*)md5, byte_size)!=0){
             bm_write_bin(dst, "error_cmp.bin");
@@ -144,7 +185,7 @@ static void * fbd(void* arg) {
 
 static void print_help(char **argv){
     printf("please follow this order:\n \
-        %s src_w src_h src_table_y_size src_name0 src_name1 src_name2 src_name3 start_x start_y crop_w crop_h dst_w dst_h dst_fmt dst_name dev_id thread_num loop_num md5\n \
+        %s src_w src_h src_table_y_size src_name0 src_name1 src_name2 src_name3 start_x start_y crop_w crop_h dst_w dst_h dst_fmt dst_name dev_id thread_num loop_num [md5 [md5_check_interval]]\n \
         %s thread_num loop_num\n", argv[0], argv[0]);
 };
 
@@ -157,6 +198,10 @@ int main(int argc, char **argv) {
     if (argc >= 19) {
         test_threads_num = atoi(argv[17]);
         test_loop_times  = atoi(argv[18]);
+    }
+    md5_check_interval = test_loop_times;
+    if (argc >= 21) {
+        md5_check_interval = atoi(argv[20]);
     }
     if (argc >= 17) {
         src_w = atoi(argv[1]);
@@ -194,10 +239,29 @@ int main(int argc, char **argv) {
         print_help(argv);
         exit(-1);
     }
+    if (md5 != NULL) {
+        if (md5_check_interval < 1) {
+            printf("invalid md5_check_interval(%d), must be >= 1\n", md5_check_interval);
+            print_help(argv);
+            exit(-1);
+        }
+        if (md5_check_interval > test_loop_times) {
+            printf("invalid md5_check_interval(%d), must be <= loop_num(%d)\n",
+                md5_check_interval, test_loop_times);
+            print_help(argv);
+            exit(-1);
+        }
+    }
     int ret = (int)bm_dev_request(&handle, dev_id);
     if (ret != 0) {
         printf("Create bm handle failed. ret = %d\n", ret);
         exit(-1);
+    }
+    if (argc <= 3) {
+        unsigned int chipid = 0;
+        if (bm_get_chipid(handle, &chipid) == BM_SUCCESS && chipid == 0x1694) {
+            md5 = "0eedfee0c5ec384e930248022567067a";
+        }
     }
     convert_ctx ctx[test_threads_num];
     #ifdef __linux__

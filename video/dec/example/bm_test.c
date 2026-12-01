@@ -226,6 +226,8 @@ static void *process_output(void* arg)
     int32_t readLen = -1, compare = 0, compareNum = 1;
     uint32_t frameSize = 0, ySize = 0, allocedSize = 0;
     int total_frame = 0, cur_frame_idx = 0;
+    uint64_t illegal_param_since = 0;
+    int illegal_param_warned = 0;
     uint64_t start_time, dec_time;
     VLOG(INFO, "Enter process_output!\n");
 
@@ -670,9 +672,28 @@ static void *process_output(void* arg)
         }
         else
         {
-            if(Ret == BM_ERR_VDEC_ILLEGAL_PARAM){
-                global_ret = -1;
-                break;
+            /* ILLEGAL_PARAM here is a normal drain state, not a decode failure:
+               keep polling until bStop; abort if it persists over 60s */
+            if(Ret == BM_ERR_VDEC_ILLEGAL_PARAM)
+            {
+                uint64_t now = osal_gettime();
+                if(!illegal_param_warned)
+                {
+                    illegal_param_warned = 1;
+                    illegal_param_since = now;
+                    VLOG(WARN, "bmvpu_dec_get_output ILLEGAL_PARAM, keep polling until bStop\n");
+                }
+                else if(now - illegal_param_since > 60000)
+                {
+                    VLOG(ERR, "ILLEGAL_PARAM persists %dms, abort process_output\n", (int)(now - illegal_param_since));
+                    break;
+                }
+            }
+            else
+            {
+                /* track last healthy poll; do NOT reset to 0, or intermittent
+                   ILLEGAL_PARAM would falsely trigger the 60s guard */
+                illegal_param_since = osal_gettime();
             }
 #ifdef __linux__
             usleep(1000);

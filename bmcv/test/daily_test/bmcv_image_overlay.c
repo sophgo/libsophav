@@ -2,7 +2,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "stb_image.h"
 
 #include "bmcv_api_ext_c.h"
 

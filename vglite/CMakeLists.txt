@@ -4,6 +4,7 @@ set(component libsophon)
 set(VGLite_LIB_NAME vg_lite CACHE INTERNAL "VGLite library name")
 set(VG_lite_path ${CMAKE_CURRENT_SOURCE_DIR})
 add_definitions(-D__LINUX__)
+# Install the selected libraries and pass their search path to all samples.
 link_directories("${vglite_lib_dir}")
 install(DIRECTORY ${vglite_lib_dir}/
     DESTINATION lib

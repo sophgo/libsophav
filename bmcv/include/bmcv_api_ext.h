@@ -2180,6 +2180,12 @@ DECL_EXPORT bm_status_t bmcv_image_draw_point(
     unsigned char       g,
     unsigned char       b);
 
+/*
+* Switch the multi-block (external tile) VPSS pipeline on/off: "1" splits one job
+* into several tile jobs, "0" runs a single job.
+*/
+DECL_EXPORT bm_status_t bmcv_vpss_tile_enable(int enable);
+
 // quality_factor = 84
 /*
 * JPEG encoding process for multiple BM_images

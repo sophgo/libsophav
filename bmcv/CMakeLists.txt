@@ -204,17 +204,15 @@ install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty/libbmcv/${LIB_VERSION}/${P
     COMPONENT ${component})
 
 if("${CHIP_NAME}" STREQUAL "cv84x6")
-    install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty/tpu_kernel_module/libfirmware_core.so
-        DESTINATION lib/tpu_module/
-        RENAME libbm1688_kernel_module.so
-        PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
-        COMPONENT ${component})
+    set(TPU_MODULE_NAME libfirmware_core.so)
 else()
-    install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty/tpu_kernel_module/libbm1688_kernel_module.so
-        DESTINATION lib/tpu_module/
-        PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
-        COMPONENT ${component})
+    set(TPU_MODULE_NAME libbm1688_kernel_module.so)
 endif()
+
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty/tpu_kernel_module/${TPU_MODULE_NAME}
+    DESTINATION lib/tpu_module/
+    PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
+    COMPONENT ${component})
 
 install(TARGETS ${BMCV_LIB_NAME}-static
     DESTINATION lib

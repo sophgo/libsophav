@@ -113,6 +113,12 @@ typedef signed long long int s64;
     #define MAX_ADDR 0x4ffffffff
     #define MIN_ADDR 0x100000000
 #endif
+/* tpukernel module file name: cv84x6 (MEDIA_V3) ships firmware_core, other chips the bm1688 module */
+#ifdef MEDIA_V3
+    #define BMCV_TPU_FIRMWARE_NAME "libfirmware_core.so"
+#else
+    #define BMCV_TPU_FIRMWARE_NAME "libbm1688_kernel_module.so"
+#endif
 #define COLOR_SPACE_YUV             0
 #define COLOR_SPACE_RGB             1
 #define COLOR_SPACE_HSV             2

@@ -81,7 +81,12 @@ static int parse_args(int argc, char *argv[], EncInputParam *input_params)
 
     memset(input_params, 0, sizeof(EncInputParam));
 
-    while ((opt = getopt_long(argc, argv, "i:o:n:d:w:h:v:f:y:c:g:q:",long_options, &option_index)) != -1)
+#ifdef BM_PCIE_MODE
+    const char *optstring = "i:o:n:d:w:h:v:f:y:c:g:q:";
+#else
+    const char *optstring = "i:o:n:w:h:v:f:y:c:g:q:";
+#endif
+    while ((opt = getopt_long(argc, argv, optstring, long_options, &option_index)) != -1)
     {
         switch (opt) {
             case 'i':
@@ -93,6 +98,11 @@ static int parse_args(int argc, char *argv[], EncInputParam *input_params)
             case 'n':
                 input_params->loop_num = atoi(optarg);
                 break;
+#ifdef BM_PCIE_MODE
+            case 'd':
+                input_params->device_index = atoi(optarg);
+                break;
+#endif
             case 'w':
                 input_params->enc_params.width = atoi(optarg);
                 break;
@@ -265,7 +275,11 @@ int main(int argc, char *argv[])
 
     // bm_jpu_set_logging_threshold(BM_JPU_LOG_LEVEL_INFO);
 
+#ifdef BM_PCIE_MODE
+    bm_jpu_enc_load(input_params.device_index);
+#else
     bm_jpu_enc_load(0);
+#endif
 
     fp_in = fopen(input_params.input_filename, "rb");
     if (fp_in == NULL) {
@@ -282,9 +296,13 @@ int main(int argc, char *argv[])
     }
 
     if (input_params.enc_params.external_memory) {
+#ifdef BM_PCIE_MODE
+        ret = bm_dev_request(&bm_handle, input_params.device_index);
+#else
         ret = bm_dev_request(&bm_handle, 0);
+#endif
         if (ret != (BmJpuEncReturnCodes)BM_SUCCESS) {
-            fprintf(stderr, "failed to request device 0\n");
+            fprintf(stderr, "failed to request device\n");
             ret = -1;
             goto cleanup;
         }
@@ -302,7 +320,11 @@ int main(int argc, char *argv[])
     for (i = 0; i < input_params.loop_num; i++) {
         printf("loop %d begin\n", i);
         /* open jpeg encoder */
+#ifdef BM_PCIE_MODE
+        ret = bm_jpu_jpeg_enc_open(&jpeg_encoder, bs_addr, input_params.enc_params.bitstream_size, input_params.device_index);
+#else
         ret = bm_jpu_jpeg_enc_open(&jpeg_encoder, bs_addr, input_params.enc_params.bitstream_size, 0);
+#endif
         if (ret != BM_JPU_ENC_RETURN_CODE_OK) {
             fprintf(stderr, "open jpeg encoder failed!\n");
             goto cleanup;
@@ -344,7 +366,11 @@ cleanup:
         fclose(fp_in);
     }
 
+#ifdef BM_PCIE_MODE
+    bm_jpu_enc_unload(input_params.device_index);
+#else
     bm_jpu_enc_unload(0);
+#endif
 
     return ret;
 }

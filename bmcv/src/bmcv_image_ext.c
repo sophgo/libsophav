@@ -16,8 +16,6 @@
 #include <dlfcn.h>
 #endif
 
-#define STB_IMAGE_IMPLEMENTATION
-#include "stb_image.h"
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
@@ -1263,7 +1261,7 @@ void bmcv_print_version() {
     if (env_val == NULL || strcmp(env_val, "1") != 0) {
         return;
     }
-    const char *fw_fname = "libbm1688_kernel_module.so";
+    const char *fw_fname = BMCV_TPU_FIRMWARE_NAME;
     static char fw_path[512] = {0};
     char cmd[1024] = {0};
     int ret = 0;
@@ -1285,7 +1283,7 @@ void bmcv_print_version() {
         LIBSOPHAV_VERSION, BRANCH, COMMIT_COUNT, COMMIT_HASH, COMMIT_DATE);
 
     if (0 != find_tpufirmaware_path(fw_path, fw_fname)) {
-        printf("libbm1684x_kernel_module.so does not exist\n");
+        printf("%s does not exist\n", fw_fname);
         return;
     }
 

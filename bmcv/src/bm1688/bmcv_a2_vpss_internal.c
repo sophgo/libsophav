@@ -10,6 +10,11 @@
 #endif
 
 #define VPSS_TIMEOUT_MS 1000
+#define BM_VPSS_EXTERNAL_TILE_SCENE 0xA5
+/* vpss_thread() only calls bm_send_image_frame() and ioctl(), the platform
+ * minimum (PTHREAD_STACK_MIN) is enough, 256K keeps a safe margin. Grow it if
+ * anything heavier is ever added to that thread. */
+#define VPSS_THREAD_STACK_SIZE (256 * 1024)
 
 #define bm_min(x, y) (((x)) < ((y)) ? (x) : (y))
 #define bm_max(x, y) (((x)) > ((y)) ? (x) : (y))
@@ -24,6 +29,11 @@
 
 /* a csc coefficient is 13 bits of magnitude, BIT(13) carries the sign flag */
 #define CSC_COEF_MAX 8191
+
+static pthread_once_t bmcv_tile_cfg_once = PTHREAD_ONCE_INIT;
+static int bmcv_tile_cfg_cols = 0;
+static int bmcv_tile_cfg_rows = 0;
+static bmcv_tile_mode_e bmcv_tile_mode = BM_TILE_UNSET;
 
 static bmcv_vpss_csc_matrix csc_default_matrix[9] = {
 	/*YUV2RGB 601 NOT FULL RANGE YCbCr2RGB_BT601*/
@@ -1124,7 +1134,8 @@ bm_status_t bm_vpss_asic(
 	bmcv_border*            border_param,
 	coverex_cfg*            coverex_param,
 	bmcv_rgn_cfg*           gop_attr,
-	bmcv_circle_cfg*        circle_attr)
+	bmcv_circle_cfg*        circle_attr,
+	bmcv_tile_cfg*          tile_cfg)
 {
 	bm_status_t ret = BM_SUCCESS;
 	vpss_thread_ctx ctx[frame_number];
@@ -1209,6 +1220,14 @@ bm_status_t bm_vpss_asic(
 
 		bm_vpss_set_csc(csc_cfg, &ctx[i].vpss_cfg);
 
+		if (tile_cfg != NULL) {
+			ctx[i].vpss_cfg.grp_csc_cfg.scene = BM_VPSS_EXTERNAL_TILE_SCENE;
+			ctx[i].vpss_cfg.grp_csc_cfg.proc_amp[0] = (int)tile_cfg[i].h_cfg;
+			ctx[i].vpss_cfg.grp_csc_cfg.proc_amp[1] = (int)tile_cfg[i].v_cfg;
+			ctx[i].vpss_cfg.grp_csc_cfg.proc_amp[2] = (int)tile_cfg[i].h_ini_ph;
+			ctx[i].vpss_cfg.grp_csc_cfg.proc_amp[3] = (int)tile_cfg[i].v_ini_ph;
+		}
+
 		if (input_crop_rect != NULL) {
 			if (input_crop_rect[i].start_x != 0 || input_crop_rect[i].start_y != 0 ||
 					input_crop_rect[i].crop_w != input[i].width || input_crop_rect[i].crop_h != input[i].height) {
@@ -1253,13 +1272,22 @@ bm_status_t bm_vpss_asic(
 	}
 	if (frame_number > 1) {
 		pthread_t pid[frame_number];
+		pthread_attr_t attr;
+		int use_attr = (pthread_attr_init(&attr) == 0);
+
+		if (use_attr && pthread_attr_setstacksize(&attr, VPSS_THREAD_STACK_SIZE) != 0)
+			use_attr = 0; /* keep the default stack if the small one is refused */
 		for (int i = 0; i < frame_number; i++) {
 			if (pthread_create(
-					&pid[i], NULL, vpss_thread, (void *)(ctx + i))) {
+					&pid[i], use_attr ? &attr : NULL, vpss_thread, (void *)(ctx + i))) {
 				bmlib_log(BMCV_LOG_TAG, BMLIB_LOG_ERROR, "create thread failed\n");
+				if (use_attr)
+					pthread_attr_destroy(&attr);
 				return BM_ERR_PARAM;
 			}
 		}
+		if (use_attr)
+			pthread_attr_destroy(&attr);
 		for (int i = 0; i < frame_number; i++) {
 			ret = pthread_join(pid[i], NULL);
 			if (ret != 0) {
@@ -1284,6 +1312,287 @@ bm_status_t bm_vpss_asic(
 		ret |= ctx[i].ret;
 	}
 	return ret;
+}
+
+/* BMCV_VPSS_TILE_ENABLE overrides bmcv_vpss_tile_enable(), read once per process:
+ * "0x0" splits automatically, "NxM" (not 1x1) splits into N x M tiles. */
+static void bmcv_tile_cfg_init(void)
+{
+	const char *tile_env = getenv("BMCV_VPSS_TILE_ENABLE");
+	int env_cols = 0;
+	int env_rows = 0;
+
+	if (tile_env == NULL || tile_env[0] == '\0')
+		return;
+
+	bmcv_tile_mode = BM_TILE_ENV;
+	if ((sscanf(tile_env, "%dx%d", &env_cols, &env_rows) == 2 ||
+		 sscanf(tile_env, "%dX%d", &env_cols, &env_rows) == 2) &&
+		(env_cols > 0 && env_rows > 0)) {
+		bmcv_tile_cfg_cols = env_cols;
+		bmcv_tile_cfg_rows = env_rows;
+	}
+}
+
+/* Switch the multi-block (external tile) VPSS pipeline on/off, one call overwrites
+ * the previous one; ignored while BMCV_VPSS_TILE_ENABLE owns the switch. */
+bm_status_t bmcv_vpss_tile_enable(int enable)
+{
+	if (enable != 0 && enable != 1) {
+		bmlib_log(BMCV_LOG_TAG, BMLIB_LOG_ERROR,
+			"bmcv vpss tile enable should be 0 or 1, but %d, %s: %s: %d\n",
+			enable, filename(__FILE__), __func__, __LINE__);
+		return BM_ERR_PARAM;
+	}
+
+	/* freeze the environment value first, it may own the switch */
+	pthread_once(&bmcv_tile_cfg_once, bmcv_tile_cfg_init);
+	if (bmcv_tile_mode != BM_TILE_ENV)
+		bmcv_tile_mode = enable ? BM_TILE_ON : BM_TILE_OFF;
+
+	return BM_SUCCESS;
+}
+
+static void bm_vpss_get_tile_split(
+	bm_image input,
+	bm_image output,
+	int*     split_cols,
+	int*     split_rows)
+{
+	const unsigned long long target_pixels = (unsigned long long)1920 * 360;
+#ifdef MEDIA_V3
+	const int max_split_num = 12; /* 2x6 */
+#else
+	const int max_split_num = 8; /* 2x4 */
+#endif
+	unsigned long long input_pixels = (unsigned long long)input.width * input.height;
+	unsigned long long output_pixels = (unsigned long long)output.width * output.height;
+	unsigned int work_width = (input_pixels >= output_pixels) ? input.width : output.width;
+	unsigned long long pixels = (input_pixels >= output_pixels) ? input_pixels : output_pixels;
+	int cols = (work_width > 4608) ? 2 : 1;
+	int rows = 1;
+	int max_rows = max_split_num / cols;
+
+	rows = (int)((pixels + (target_pixels * cols) - 1) / (target_pixels * cols));
+	if (rows < 1)
+		rows = 1;
+	if (rows > max_rows)
+		rows = max_rows;
+
+	/* bm_vpss_asic_tile() already ran the one-shot read, use the cached values */
+	if (bmcv_tile_cfg_cols > 0 && bmcv_tile_cfg_rows > 0) {
+		cols = bmcv_tile_cfg_cols;
+		rows = bmcv_tile_cfg_rows;
+	}
+
+	if (cols * rows > max_split_num) { /* keep the ioctl batch within bounds */
+		bmlib_log(BMCV_LOG_TAG, BMLIB_LOG_DEBUG,
+			"vpss tile split %dx%d is too large, fallback to no split\n", cols, rows);
+		cols = 1;
+		rows = 1;
+	}
+
+	*split_cols = cols;
+	*split_rows = rows;
+}
+
+/* The environment wins while it owns the switch, otherwise it stays off until
+ * bmcv_vpss_tile_enable(1) is called. */
+static int bm_vpss_tile_disabled(void)
+{
+	pthread_once(&bmcv_tile_cfg_once, bmcv_tile_cfg_init);
+	return (bmcv_tile_mode == BM_TILE_UNSET ||
+		bmcv_tile_mode == BM_TILE_OFF);
+}
+
+static int bm_vpss_is_full_crop(bm_image input, bmcv_rect_t* input_crop_rect)
+{
+	return input_crop_rect == NULL ||
+		(input_crop_rect[0].start_x == 0 && input_crop_rect[0].start_y == 0 &&
+		 input_crop_rect[0].crop_w == (unsigned int)input.width &&
+		 input_crop_rect[0].crop_h == (unsigned int)input.height);
+}
+
+static int bm_vpss_is_full_padding(bm_image output, bmcv_padding_attr_t* padding_attr)
+{
+	return padding_attr == NULL ||
+		(padding_attr[0].dst_crop_stx == 0 && padding_attr[0].dst_crop_sty == 0 &&
+		 padding_attr[0].dst_crop_w == (unsigned int)output.width &&
+		 padding_attr[0].dst_crop_h == (unsigned int)output.height);
+}
+
+bm_status_t bm_vpss_asic_tile(
+	bm_handle_t             handle,
+	int                     frame_number,
+	bm_image*               input,
+	bm_image*               output,
+	bmcv_rect_t*            input_crop_rect,
+	bmcv_padding_attr_t*    padding_attr,
+	bmcv_resize_algorithm   algorithm,
+	bmcv_csc_cfg*           csc_cfg,
+	bmcv_convert_to_attr*   convert_to_attr,
+	bmcv_border*            border_param,
+	coverex_cfg*            coverex_param,
+	bmcv_rgn_cfg*           gop_attr,
+	bmcv_circle_cfg*        circle_attr)
+{
+	int split_cols = 1;
+	int split_rows = 1;
+	int split_num = 1;
+	int idx = 0;
+
+	if (bm_vpss_tile_disabled() || frame_number != 1 ||
+		!bm_vpss_is_full_padding(output[0], padding_attr) ||
+		convert_to_attr != NULL || border_param != NULL || coverex_param != NULL ||
+		gop_attr != NULL || circle_attr != NULL || csc_cfg->flip_mode != NO_FLIP ||
+		!bm_vpss_is_full_crop(input[0], input_crop_rect) ||
+		(algorithm != BMCV_INTER_LINEAR && algorithm != BMCV_INTER_NEAREST &&
+		 algorithm != BMCV_INTER_BICUBIC)) {
+		return bm_vpss_asic(handle, frame_number, input, output, input_crop_rect, padding_attr,
+			algorithm, csc_cfg, convert_to_attr, border_param, coverex_param, gop_attr,
+			circle_attr, NULL);
+	}
+
+	bm_vpss_get_tile_split(input[0], output[0], &split_cols, &split_rows);
+	split_num = split_cols * split_rows;
+	if (split_num <= 1) {
+		return bm_vpss_asic(handle, frame_number, input, output, input_crop_rect, padding_attr,
+			algorithm, csc_cfg, convert_to_attr, border_param, coverex_param, gop_attr,
+			circle_attr, NULL);
+	}
+
+	bm_image input_tile[split_num];
+	bm_image output_tile[split_num];
+	bmcv_rect_t crop_rect[split_num];
+	bmcv_padding_attr_t pad_attr[split_num];
+	bmcv_tile_cfg tile_cfg[split_num];
+	unsigned int fix = 23;
+	unsigned long long h_fac = ((unsigned long long)input[0].width << fix) / output[0].width;
+	unsigned long long v_fac = ((unsigned long long)input[0].height << fix) / output[0].height;
+	unsigned int overlap_before = (algorithm == BMCV_INTER_BICUBIC) ? 2 : 1;
+	unsigned int overlap_after = (algorithm == BMCV_INTER_BICUBIC) ? 4 : 1;
+	/* a sub-sampled plane can only be cut on an even border, as the driver does too */
+	int in_sub_w = !is_full_image(input[0].image_format);
+	int in_sub_h = is_yuv420_image(input[0].image_format);
+	int out_sub_w = !is_full_image(output[0].image_format);
+	int out_sub_h = is_yuv420_image(output[0].image_format);
+	long long h_base = 0;
+	long long v_base = 0;
+
+	if (in_sub_w || in_sub_h) {
+		if (overlap_before < 2)
+			overlap_before = 2;
+		if (overlap_after < 2)
+			overlap_after = 2;
+	}
+
+	if (algorithm == BMCV_INTER_NEAREST) {
+		h_base = -(long long)(1U << 22);
+		v_base = -(long long)(1U << 22);
+	} else {
+		h_base = (h_fac >= (1ULL << 23)) ?
+			(long long)((h_fac - (1ULL << 23)) >> 1) :
+			-(long long)(((1ULL << 23) - h_fac) >> 1);
+		v_base = (v_fac >= (1ULL << 23)) ?
+			(long long)((v_fac - (1ULL << 23)) >> 1) :
+			-(long long)(((1ULL << 23) - v_fac) >> 1);
+	}
+
+	memset(pad_attr, 0, sizeof(pad_attr));
+	for (int row = 0; row < split_rows; row++) {
+		unsigned int dst_start_y = output[0].height * row / split_rows;
+		unsigned int dst_end_y = output[0].height * (row + 1) / split_rows;
+		unsigned int src_start_y;
+		unsigned int src_end_y;
+		unsigned int crop_start_y;
+		unsigned int crop_end_y;
+
+		/* even borders for sub-sampled planes, rounded up so neighbours stay adjacent */
+		if (out_sub_h) {
+			dst_start_y = (dst_start_y + 1) & ~1U;
+			dst_end_y = (dst_end_y + 1) & ~1U;
+			if (dst_end_y > (unsigned int)output[0].height)
+				dst_end_y = (unsigned int)output[0].height & ~1U;
+		}
+		src_start_y = (unsigned int)(((unsigned long long)dst_start_y *
+			input[0].height) / output[0].height);
+		src_end_y = (unsigned int)(((unsigned long long)dst_end_y *
+			input[0].height + output[0].height - 1) / output[0].height);
+		crop_start_y = (row == 0 || src_start_y < overlap_before) ?
+			src_start_y : src_start_y - overlap_before;
+		crop_end_y = (row == split_rows - 1 ||
+			src_end_y + overlap_after > (unsigned int)input[0].height) ?
+			src_end_y : src_end_y + overlap_after;
+		if (in_sub_h) {
+			crop_start_y &= ~1U;
+			crop_end_y = (crop_end_y + 1) & ~1U;
+			if (crop_end_y > (unsigned int)input[0].height)
+				crop_end_y = (unsigned int)input[0].height & ~1U;
+		}
+
+		for (int col = 0; col < split_cols; col++) {
+			unsigned int dst_start_x = output[0].width * col / split_cols;
+			unsigned int dst_end_x = output[0].width * (col + 1) / split_cols;
+			unsigned int src_start_x;
+			unsigned int src_end_x;
+			unsigned int crop_start_x;
+			unsigned int crop_end_x;
+
+			if (out_sub_w) {
+				dst_start_x = (dst_start_x + 1) & ~1U;
+				dst_end_x = (dst_end_x + 1) & ~1U;
+				if (dst_end_x > (unsigned int)output[0].width)
+					dst_end_x = (unsigned int)output[0].width & ~1U;
+			}
+			src_start_x = (unsigned int)(((unsigned long long)dst_start_x *
+				input[0].width) / output[0].width);
+			src_end_x = (unsigned int)(((unsigned long long)dst_end_x *
+				input[0].width + output[0].width - 1) / output[0].width);
+			crop_start_x = (col == 0 || src_start_x < overlap_before) ?
+				src_start_x : src_start_x - overlap_before;
+			crop_end_x = (col == split_cols - 1 ||
+				src_end_x + overlap_after > (unsigned int)input[0].width) ?
+				src_end_x : src_end_x + overlap_after;
+			if (in_sub_w) {
+				crop_start_x &= ~1U;
+				crop_end_x = (crop_end_x + 1) & ~1U;
+				if (crop_end_x > (unsigned int)input[0].width)
+					crop_end_x = (unsigned int)input[0].width & ~1U;
+			}
+
+			if (dst_end_x <= dst_start_x || dst_end_y <= dst_start_y)
+				continue;
+			if (crop_end_x <= crop_start_x || crop_end_y <= crop_start_y)
+				continue;
+
+			/* keep the phase the pixel has in the un-tiled pass, offset by crop start */
+			input_tile[idx] = input[0];
+			output_tile[idx] = output[0];
+			crop_rect[idx].start_x = crop_start_x;
+			crop_rect[idx].start_y = crop_start_y;
+			crop_rect[idx].crop_w = crop_end_x - crop_start_x;
+			crop_rect[idx].crop_h = crop_end_y - crop_start_y;
+			pad_attr[idx].dst_crop_stx = dst_start_x;
+			pad_attr[idx].dst_crop_sty = dst_start_y;
+			pad_attr[idx].dst_crop_w = dst_end_x - dst_start_x;
+			pad_attr[idx].dst_crop_h = dst_end_y - dst_start_y;
+			pad_attr[idx].if_memset = 0;
+			tile_cfg[idx].h_cfg = (unsigned int)h_fac;
+			tile_cfg[idx].v_cfg = (unsigned int)v_fac;
+			tile_cfg[idx].h_ini_ph = (unsigned int)(h_base +
+				(long long)((unsigned long long)dst_start_x * h_fac) -
+				(long long)((unsigned long long)crop_start_x << fix));
+			tile_cfg[idx].v_ini_ph = (unsigned int)(v_base +
+				(long long)((unsigned long long)dst_start_y * v_fac) -
+				(long long)((unsigned long long)crop_start_y << fix));
+			idx++;
+		}
+	}
+
+	/* every split has at least one non-empty tile while the frame is >= 2x2 */
+	return bm_vpss_asic(handle, idx, input_tile, output_tile, crop_rect, pad_attr,
+		algorithm, csc_cfg, convert_to_attr, border_param, coverex_param, gop_attr,
+		circle_attr, tile_cfg);
 }
 
 int is_need_width_align_input(bm_image input, int chipid)
@@ -1451,7 +1760,7 @@ static bm_status_t bm_vpss_multi_parameter_processing_inner(
 
 	csc_cfg.flip_mode = flip_mode;
 
-	ret = bm_vpss_asic(handle, frame_number, in_align, out_align, input_crop_rect, padding_attr,
+	ret = bm_vpss_asic_tile(handle, frame_number, in_align, out_align, input_crop_rect, padding_attr,
 		algorithm, &csc_cfg, convert_to_attr, border_param, coverex_param, gop_attr, circle_attr);
 	if (ret != BM_SUCCESS)
 		goto fail;
@@ -1493,6 +1802,142 @@ fail:
 	return ret;
 }
 
+#ifdef MEDIA_V3
+/* CV84X6 FBD two-pass decompress writes a full-size I420 frame (pass1 fills
+ * the 3 planes, pass2 appends the rest of luma); scratch must be full source size. */
+static bm_status_t cv84x6_fbd_decompress(bm_handle_t handle, bm_image *cmp, bm_image *lin)
+{
+	int w = cmp->width, h = cmp->height;
+	int chroma_pitch = ALIGN(w / 2, 16);
+	int stride[3];
+	bm_status_t ret;
+
+	/* pass2 walks the luma as w/2-wide rows, so two of them only rejoin into one
+	 * real row when w/2 needs no padding to reach the 16 byte pitch alignment. */
+	if (w & 0x1f) {
+		bmlib_log(BMCV_LOG_TAG, BMLIB_LOG_ERROR,
+			"fbd width(%d) must be 32 aligned %s: %s: %d\n",
+			w, filename(__FILE__), __func__, __LINE__);
+		return BM_ERR_PARAM;
+	}
+
+	stride[0] = chroma_pitch * 2;
+	stride[1] = chroma_pitch;
+	stride[2] = chroma_pitch;
+
+	ret = bm_image_create(handle, h, w, FORMAT_YUV420P, DATA_TYPE_EXT_1N_BYTE, lin, stride);
+	if (ret != BM_SUCCESS) {
+		bmlib_log(BMCV_LOG_TAG, BMLIB_LOG_ERROR,
+			"fbd scratch create fail %s: %s: %d\n", filename(__FILE__), __func__, __LINE__);
+		return ret;
+	}
+	if (bm_image_alloc_dev_mem(*lin, BMCV_HEAP1_ID) != BM_SUCCESS) {
+		bmlib_log(BMCV_LOG_TAG, BMLIB_LOG_ERROR,
+			"fbd scratch dev alloc fail %s: %s: %d\n", filename(__FILE__), __func__, __LINE__);
+		bm_image_destroy(lin);
+		return BM_ERR_NOMEM;
+	}
+
+	/* full size, no crop, no padding, no CSC: the only shape the two-pass handles */
+	ret = bm_vpss_multi_parameter_processing_inner(handle, 1, cmp, lin, NULL, NULL,
+		BMCV_INTER_NEAREST, CSC_MAX_ENUM, NULL, NULL, NULL, NULL, NULL, NO_FLIP, NULL);
+	if (ret != BM_SUCCESS)
+		bm_image_destroy(lin);
+
+	return ret;
+}
+
+/* Expand every compressed input into lin[] and point vpss_in at it; leave
+ * vpss_in alone when nothing to do. created[] slots are caller-owned on failure. */
+static bm_status_t cv84x6_fbd_prepass(bm_handle_t handle, int frame_number, bm_image *input,
+	bm_image *lin, int *created, bm_image **vpss_in)
+{
+	unsigned int chipid = BM1688;
+	bm_status_t ret;
+	int i, cmp_num = 0;
+
+	if (bm_get_chipid(handle, &chipid) != BM_SUCCESS || chipid != CV84X6)
+		return BM_SUCCESS;
+
+	for (i = 0; i < frame_number; i++)
+		if (input[i].image_format == FORMAT_COMPRESSED)
+			cmp_num++;
+	if (cmp_num == 0)
+		return BM_SUCCESS;
+
+	for (i = 0; i < frame_number; i++) {
+		if (input[i].image_format != FORMAT_COMPRESSED) {
+			lin[i] = input[i];
+			continue;
+		}
+		ret = cv84x6_fbd_decompress(handle, &input[i], &lin[i]);
+		if (ret != BM_SUCCESS)
+			return ret;
+		created[i] = 1;
+	}
+
+	*vpss_in = lin;
+	return BM_SUCCESS;
+}
+
+/* CV84X6 FBD two-pass writes a full-size I420 frame straight into the channel
+ * output addr; a 1:1 YUV420P copy with no crop/pad/CSC/flip needs no scratch. */
+static bool cv84x6_fbd_stride_match(bm_image *img)
+{
+	int w = img->width;
+	int chroma_pitch = ALIGN(w / 2, 16);
+	int stride[3];
+
+	if (bm_image_get_stride(*img, stride) != BM_SUCCESS)
+		return false;
+	return stride[0] == chroma_pitch * 2 &&
+	       stride[1] == chroma_pitch &&
+	       stride[2] == chroma_pitch;
+}
+
+static bool cv84x6_fbd_passthrough_check(bm_handle_t handle, int frame_number,
+	bm_image *input, bm_image *output, bmcv_rect_t *input_crop_rect,
+	bmcv_padding_attr_t *padding_attr, csc_type_t csc_type, csc_matrix_t *matrix,
+	bmcv_convert_to_attr *convert_to_attr, bmcv_border *border_param,
+	coverex_cfg *coverex_param, bmcv_rgn_cfg *gop_attr, bmcv_flip_mode flip_mode,
+	bmcv_circle_cfg *circle_attr)
+{
+	unsigned int chipid = BM1688;
+	int i;
+
+	if (bm_get_chipid(handle, &chipid) != BM_SUCCESS || chipid != CV84X6)
+		return false;
+
+	/* no optional post-processing may be requested */
+	if (padding_attr || matrix || convert_to_attr || border_param ||
+	    coverex_param || gop_attr || circle_attr)
+		return false;
+	if (csc_type != CSC_MAX_ENUM)
+		return false;
+	if (flip_mode != NO_FLIP)
+		return false;
+
+	for (i = 0; i < frame_number; i++) {
+		if (input[i].image_format != FORMAT_COMPRESSED)
+			return false;
+		if (output[i].image_format != FORMAT_YUV420P)
+			return false;
+		if (output[i].width != input[i].width ||
+		    output[i].height != input[i].height)
+			return false;
+		if (!cv84x6_fbd_stride_match(&output[i]))
+			return false;
+		if (input_crop_rect) {
+			bmcv_rect_t *r = &input_crop_rect[i];
+			if (r->start_x != 0 || r->start_y != 0 ||
+			    r->crop_w != input[i].width || r->crop_h != input[i].height)
+				return false;
+		}
+	}
+	return true;
+}
+#endif
+
 bm_status_t bm_vpss_multi_parameter_processing(
 	bm_handle_t             handle,
 	int                     frame_number,
@@ -1513,9 +1958,29 @@ bm_status_t bm_vpss_multi_parameter_processing(
 #ifdef MEDIA_V3
 	bm_image pass1_out[frame_number];
 	bm_image rgb_hit[frame_number], out_hit[frame_number];
+	bm_image fbd_lin[frame_number];
+	int fbd_created[frame_number];
 	int hit_idx[frame_number];
 	bm_status_t ret = BM_SUCCESS;
+	bm_image *vpss_in = input;
 	int hit = 0, i;
+
+	/* CV84X6 FBD two-pass already writes a 1:1 I420 frame into the output addr;
+	 * with nothing else requested, skip the scratch + second VPSS pass. */
+	if (cv84x6_fbd_passthrough_check(handle, frame_number, input, output,
+			input_crop_rect, padding_attr, csc_type, matrix, convert_to_attr,
+			border_param, coverex_param, gop_attr, flip_mode, circle_attr)) {
+		return bm_vpss_multi_parameter_processing_inner(handle, frame_number, input, output,
+			input_crop_rect, padding_attr, algorithm, csc_type, matrix, convert_to_attr,
+			border_param, coverex_param, gop_attr, flip_mode, circle_attr);
+	}
+
+	/* CV84X6 cannot scale straight out of a compressed frame, so turn any such
+	 * input into a linear one before the rest of the pipeline looks at it. */
+	memset(fbd_created, 0, sizeof(fbd_created));
+	ret = cv84x6_fbd_prepass(handle, frame_number, input, fbd_lin, fbd_created, &vpss_in);
+	if (ret != BM_SUCCESS)
+		goto fbd_out;
 
 	if (flip_mode == HORIZONTAL_FLIP || flip_mode == ROTATE_180) {
 		memset(rgb_hit, 0, sizeof(rgb_hit));
@@ -1530,10 +1995,12 @@ bm_status_t bm_vpss_multi_parameter_processing(
 		}
 	}
 
-	if (hit == 0)
-		return bm_vpss_multi_parameter_processing_inner(handle, frame_number, input, output,
+	if (hit == 0) {
+		ret = bm_vpss_multi_parameter_processing_inner(handle, frame_number, vpss_in, output,
 			input_crop_rect, padding_attr, algorithm, csc_type, matrix, convert_to_attr,
 			border_param, coverex_param, gop_attr, flip_mode, circle_attr);
+		goto fbd_out;
+	}
 
 	for (i = 0; i < hit; i++) {
 		ret = bm_image_create(handle, out_hit[i].height, out_hit[i].width,
@@ -1554,7 +2021,7 @@ bm_status_t bm_vpss_multi_parameter_processing(
 	}
 
 	/* pass 1: original params + flip; hit frames land in the RGB scratch, the rest in their own output */
-	ret = bm_vpss_multi_parameter_processing_inner(handle, frame_number, input, pass1_out,
+	ret = bm_vpss_multi_parameter_processing_inner(handle, frame_number, vpss_in, pass1_out,
 		input_crop_rect, padding_attr, algorithm, csc_type, matrix, convert_to_attr,
 		border_param, coverex_param, gop_attr, flip_mode, circle_attr);
 	if (ret != BM_SUCCESS)
@@ -1563,17 +2030,15 @@ bm_status_t bm_vpss_multi_parameter_processing(
 	/* pass 2: RGB -> NV12/NV21, plain CSC, no flip, so it never re-enters this wrapper */
 	ret = bm_vpss_multi_parameter_processing_inner(handle, hit, rgb_hit, out_hit,
 		NULL, NULL, algorithm, CSC_MAX_ENUM, NULL, NULL, NULL, NULL, NULL, NO_FLIP, NULL);
-	if (ret != BM_SUCCESS)
-		goto fail;
 
+fail:
 	/* rgb_hit is memset, so destroying slots that were never created is safe */
 	for (i = 0; i < hit; i++)
 		bm_image_destroy(&rgb_hit[i]);
-	return BM_SUCCESS;
-
-fail:
-	for (i = 0; i < hit; i++)
-		bm_image_destroy(&rgb_hit[i]);
+fbd_out:
+	for (i = 0; i < frame_number; i++)
+		if (fbd_created[i])
+			bm_image_destroy(&fbd_lin[i]);
 	return ret;
 #else
 	return bm_vpss_multi_parameter_processing_inner(handle, frame_number, input, output,

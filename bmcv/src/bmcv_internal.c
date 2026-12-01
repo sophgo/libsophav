@@ -30,7 +30,6 @@ EXTERN_C IMAGE_DOS_HEADER __ImageBase;
 #else
 #define DLLEXPORT __attribute__((visibility("default")))
 #endif
-#define FIRMWARE_NAME "libbm1688_kernel_module.so"
 #define TIME_COST_US(start, end) ((end.tv_sec - start.tv_sec) * 1000000 + (end.tv_usec - start.tv_usec))
 
 DLLEXPORT const char *libbmcv_version_string =
@@ -173,7 +172,7 @@ int find_tpufirmaware_path(char fw_path[512], const char* path){
 static pthread_mutex_t tpu_load_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 bm_status_t bm_load_tpu_module(bm_handle_t handle, tpu_kernel_module_t *tpu_module, int core_id){
-    const  char* fw_fname = FIRMWARE_NAME;
+    const  char* fw_fname = BMCV_TPU_FIRMWARE_NAME;
     static char fw_path[512] = {0};
     static bool first = true;
 
@@ -187,10 +186,10 @@ bm_status_t bm_load_tpu_module(bm_handle_t handle, tpu_kernel_module_t *tpu_modu
         first = false;
     }
     pthread_mutex_unlock(&tpu_load_mutex);
-    int key_size = strlen(FIRMWARE_NAME);
+    int key_size = strlen(BMCV_TPU_FIRMWARE_NAME);
     *tpu_module = tpu_kernel_load_module_file_key_to_core(handle,
                                                  fw_path,
-                                                 FIRMWARE_NAME,
+                                                 BMCV_TPU_FIRMWARE_NAME,
                                                  key_size,
                                                  core_id);
     if(*tpu_module == NULL){

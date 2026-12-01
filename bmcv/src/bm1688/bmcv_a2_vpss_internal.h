@@ -59,6 +59,22 @@ typedef enum bmcv_vpss_csc_type {
 	VPSS_CSC_YUV2YUV,
 } bmcv_vpss_csc_type;
 
+/* UNSET means bmcv_vpss_tile_enable() was not called yet, ENV means the
+ * BMCV_VPSS_TILE_ENABLE environment variable owns the switch. */
+typedef enum bmcv_tile_api_mode {
+	BM_TILE_UNSET = -1,
+	BM_TILE_OFF = 0,
+	BM_TILE_ON = 1,
+	BM_TILE_ENV = 2,
+} bmcv_tile_mode_e;
+
+typedef struct bmcv_tile_cfg_s {
+	unsigned int h_cfg;
+	unsigned int v_cfg;
+	unsigned int h_ini_ph;
+	unsigned int v_ini_ph;
+} bmcv_tile_cfg;
+
 typedef struct bmcv_csc_cfg {
 	u8 is_fancy;
 	u8 is_user_defined_matrix;

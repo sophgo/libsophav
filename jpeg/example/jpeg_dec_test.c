@@ -79,7 +79,12 @@ static int parse_args(int argc, char *argv[], DecInputParam *params)
 
     memset(params, 0, sizeof(DecInputParam));
 
-    while ((opt = getopt_long(argc, argv, "i:o:n:d:c:g:s:r:w:h:", long_options, &option_index)) != -1) {
+#ifdef BM_PCIE_MODE
+    const char *optstring = "i:o:n:d:c:g:s:r:w:h:";
+#else
+    const char *optstring = "i:o:n:c:g:s:r:w:h:";
+#endif
+    while ((opt = getopt_long(argc, argv, optstring, long_options, &option_index)) != -1) {
         switch (opt) {
             case 'i':
                 params->input_filename = optarg;
@@ -90,6 +95,11 @@ static int parse_args(int argc, char *argv[], DecInputParam *params)
             case 'n':
                 params->loop_num = atoi(optarg);
                 break;
+#ifdef BM_PCIE_MODE
+            case 'd':
+                params->device_index = atoi(optarg);
+                break;
+#endif
             case 'c':
                 params->dump_crop = atoi(optarg);
                 break;
@@ -304,7 +314,11 @@ int main(int argc, char *argv[])
 
     /* User memory config */
     if (dec_params.external_mem) {
+#ifdef BM_PCIE_MODE
+        ret = bm_dev_request(&bm_handle, dec_params.device_index);
+#else
         ret = bm_dev_request(&bm_handle, 0);
+#endif
         if (ret != BM_SUCCESS) {
             fprintf(stderr, "failed to request handle\n");
             ret = -1;
@@ -336,7 +350,11 @@ int main(int argc, char *argv[])
     bm_jpu_set_logging_threshold(BM_JPU_LOG_LEVEL_ERROR);
 
     /* Load JPU */
+#ifdef BM_PCIE_MODE
+    ret = bm_jpu_dec_load(dec_params.device_index);
+#else
     ret = bm_jpu_dec_load(0);
+#endif
     if (ret != BM_JPU_DEC_RETURN_CODE_OK) {
         ret = -1;
         goto cleanup;
@@ -349,7 +367,11 @@ int main(int argc, char *argv[])
     open_params.max_frame_height = dec_params.max_height;
     open_params.chroma_interleave = (BmJpuChromaFormat)dec_params.cbcr_interleave;
     open_params.bs_buffer_size = dec_params.bs_size;
+#ifdef BM_PCIE_MODE
+    open_params.device_index = dec_params.device_index;
+#else
     open_params.device_index = 0;
+#endif
     open_params.timeout = dec_params.timeout_on_open;
     open_params.timeout_count = dec_params.timeout_count_on_open;
     if (dec_params.roi.w && dec_params.roi.h) {
@@ -428,7 +450,11 @@ cleanup:
     }
 
     /* Unload JPU */
+#ifdef BM_PCIE_MODE
+    bm_jpu_dec_unload(dec_params.device_index);
+#else
     bm_jpu_dec_unload(0);
+#endif
 
     /* Free external memory */
     if (bm_handle != NULL) {
