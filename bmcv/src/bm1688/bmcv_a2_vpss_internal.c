@@ -1302,8 +1302,11 @@ bm_status_t bm_vpss_asic(
 		if (ctx[i].ret != BM_SUCCESS || is_dump_info) {
 			dump_vpss_param(i, input[i], output[i], input_crop_rect, padding_attr,
 				algorithm, csc_cfg, convert_to_attr, border_param, coverex_param, gop_attr);
-#ifndef BM_PCIE_MODE
-			system("cat /proc/soph/vpss");
+#ifdef BM_PCIE_MODE
+#elif MEDIA_V3
+			system("cat /proc/vppinfo");
+#else
+			system("cat /proc/soph/vppinfo");
 #endif
 		}
 		if (ctx[i].ret != BM_SUCCESS) {
@@ -1595,17 +1598,12 @@ bm_status_t bm_vpss_asic_tile(
 		circle_attr, tile_cfg);
 }
 
-int is_need_width_align_input(bm_image input, int chipid)
+int is_need_width_align_input(bm_image input)
 {
-	switch(chipid) {
-        case BM1688_PREV:
-        case BM1688:
-		    if (((input.image_private->memory_layout[1].pitch_stride % 16) != 0) && is_yuv420_image(input.image_format))
-		        return 1;
-		    break;
-        default:
-			break;
-	}
+#ifndef MEDIA_V3
+	if (((input.image_private->memory_layout[1].pitch_stride % 16) != 0) && is_yuv420_image(input.image_format))
+		return 1;
+#endif
 	if ((input.image_private->data[0].u.device.device_addr % 2 != 0) &&
 		(input.image_format == FORMAT_GRAY || is_yuv420_image(input.image_format) ||
 		input.image_format == FORMAT_NV16 || input.image_format == FORMAT_NV61 ||
@@ -1709,15 +1707,8 @@ static bm_status_t bm_vpss_multi_parameter_processing_inner(
 		}
 	}
 
-	unsigned int chipid = CV84X6;
-	ret = bm_get_chipid(handle, &chipid);
-	if(ret != BM_SUCCESS) {
-		bmlib_log(BMCV_LOG_TAG, BMLIB_LOG_ERROR, "VPSS get chipid error! \n");
-		return ret;
-	}
-
 	for (i = 0; i < frame_number; i++) {
-		in_need_copy[i] = is_need_width_align_input(input[i], chipid);
+		in_need_copy[i] = is_need_width_align_input(input[i]);
 		if (in_need_copy[i]) {
 			int src_stride[3];
 			int align_stride[3];
@@ -1807,25 +1798,8 @@ fail:
  * the 3 planes, pass2 appends the rest of luma); scratch must be full source size. */
 static bm_status_t cv84x6_fbd_decompress(bm_handle_t handle, bm_image *cmp, bm_image *lin)
 {
-	int w = cmp->width, h = cmp->height;
-	int chroma_pitch = ALIGN(w / 2, 16);
-	int stride[3];
 	bm_status_t ret;
-
-	/* pass2 walks the luma as w/2-wide rows, so two of them only rejoin into one
-	 * real row when w/2 needs no padding to reach the 16 byte pitch alignment. */
-	if (w & 0x1f) {
-		bmlib_log(BMCV_LOG_TAG, BMLIB_LOG_ERROR,
-			"fbd width(%d) must be 32 aligned %s: %s: %d\n",
-			w, filename(__FILE__), __func__, __LINE__);
-		return BM_ERR_PARAM;
-	}
-
-	stride[0] = chroma_pitch * 2;
-	stride[1] = chroma_pitch;
-	stride[2] = chroma_pitch;
-
-	ret = bm_image_create(handle, h, w, FORMAT_YUV420P, DATA_TYPE_EXT_1N_BYTE, lin, stride);
+	ret = bm_image_create(handle, cmp->height, cmp->width, FORMAT_YUV420P, DATA_TYPE_EXT_1N_BYTE, lin, NULL);
 	if (ret != BM_SUCCESS) {
 		bmlib_log(BMCV_LOG_TAG, BMLIB_LOG_ERROR,
 			"fbd scratch create fail %s: %s: %d\n", filename(__FILE__), __func__, __LINE__);
@@ -1852,12 +1826,8 @@ static bm_status_t cv84x6_fbd_decompress(bm_handle_t handle, bm_image *cmp, bm_i
 static bm_status_t cv84x6_fbd_prepass(bm_handle_t handle, int frame_number, bm_image *input,
 	bm_image *lin, int *created, bm_image **vpss_in)
 {
-	unsigned int chipid = BM1688;
 	bm_status_t ret;
 	int i, cmp_num = 0;
-
-	if (bm_get_chipid(handle, &chipid) != BM_SUCCESS || chipid != CV84X6)
-		return BM_SUCCESS;
 
 	for (i = 0; i < frame_number; i++)
 		if (input[i].image_format == FORMAT_COMPRESSED)
@@ -1902,17 +1872,13 @@ static bool cv84x6_fbd_passthrough_check(bm_handle_t handle, int frame_number,
 	coverex_cfg *coverex_param, bmcv_rgn_cfg *gop_attr, bmcv_flip_mode flip_mode,
 	bmcv_circle_cfg *circle_attr)
 {
-	unsigned int chipid = BM1688;
-	int i;
-
-	if (bm_get_chipid(handle, &chipid) != BM_SUCCESS || chipid != CV84X6)
-		return false;
+	int i, input_w, input_h;
 
 	/* no optional post-processing may be requested */
-	if (padding_attr || matrix || convert_to_attr || border_param ||
+	if (matrix || convert_to_attr || border_param ||
 	    coverex_param || gop_attr || circle_attr)
 		return false;
-	if (csc_type != CSC_MAX_ENUM)
+	if (csc_type != CSC_MAX_ENUM && csc_type != CSC_YUV2YUV)
 		return false;
 	if (flip_mode != NO_FLIP)
 		return false;
@@ -1922,17 +1888,20 @@ static bool cv84x6_fbd_passthrough_check(bm_handle_t handle, int frame_number,
 			return false;
 		if (output[i].image_format != FORMAT_YUV420P)
 			return false;
-		if (output[i].width != input[i].width ||
-		    output[i].height != input[i].height)
-			return false;
 		if (!cv84x6_fbd_stride_match(&output[i]))
 			return false;
 		if (input_crop_rect) {
-			bmcv_rect_t *r = &input_crop_rect[i];
-			if (r->start_x != 0 || r->start_y != 0 ||
-			    r->crop_w != input[i].width || r->crop_h != input[i].height)
-				return false;
+			input_w = input_crop_rect[i].crop_w;
+			input_h = input_crop_rect[i].crop_h;
+		} else {
+			input_w = input[i].width;
+			input_h = input[i].height;
 		}
+		if (output[i].width != input_w || output[i].height != input_h)
+			return false;
+		if (padding_attr &&
+			!bm_vpss_is_full_padding(output[i], padding_attr + i))
+			return false;
 	}
 	return true;
 }
