@@ -108,6 +108,12 @@ else()
     project("libsophav")
 endif()
 
+# Security hardening flags
+add_compile_options(-fstack-protector-strong)
+# Use both add_link_options and CMAKE_SHARED_LINKER_FLAGS to ensure flags take effect
+add_link_options(-Wl,-z,relro,-z,now -Wl,-z,noexecstack)
+set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-z,relro,-z,now -Wl,-z,noexecstack")
+
 #if("${PLATFORM}" STREQUAL "soc" OR "${PLATFORM}" STREQUAL "pcie_arm64")
 #    set(CMAKE_TOOLCHAIN_FILE cmake/aarch64-gnu.toolchain.cmake)
 #    #include(cmake/aarch64-gnu.toolchain.cmake)

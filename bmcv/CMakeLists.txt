@@ -38,7 +38,19 @@ set(component libsophon)
 
 add_library(${BMCV_LIB_NAME} SHARED ${SRCS})
 target_link_libraries(${BMCV_LIB_NAME} bmlib dl)
+target_link_options(${BMCV_LIB_NAME} PRIVATE -Wl,-z,relro,-z,now -Wl,-z,noexecstack)
 # target_link_libraries(${BMCV_LIB_NAME} bmlib dl bmjpeg turbojpeg)
+# Disable RPATH to avoid embedding build-machine paths into the shared library
+set_target_properties(${BMCV_LIB_NAME} PROPERTIES SKIP_BUILD_RPATH TRUE)
+# strip local symbols and debug info for release; keep symbols when DEBUG=on or Debug build
+if(NOT "${DEBUG}" STREQUAL "on" AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+    add_custom_command(TARGET ${BMCV_LIB_NAME} POST_BUILD
+        COMMAND ${CMAKE_STRIP} --strip-unneeded $<TARGET_FILE:${BMCV_LIB_NAME}>
+        COMMENT "stripping symbols from ${BMCV_LIB_NAME}")
+else()
+    add_custom_command(TARGET ${BMCV_LIB_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E echo "DEBUG build, skip strip ${BMCV_LIB_NAME}")
+endif()
 
 # avoid to compile source file repeated
 add_library(${BMCV_LIB_NAME}-static STATIC $<TARGET_OBJECTS:${BMCV_LIB_NAME}>)

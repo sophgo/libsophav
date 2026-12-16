@@ -26,15 +26,15 @@ else
     CMAKE_CXX_COMPILER=$(which aarch64-linux-gnu-g++)
 fi
 
+unset CFLAGS CXXFLAGS LDFLAGS
 rm -rf buildit install
 mkdir buildit
 pushd buildit
-cmake -DPLATFORM=${PLATFORM} -DSUBTYPE=asic -DCMAKE_INSTALL_PREFIX=../install -DDEBUG=on \
+cmake -DPLATFORM=${PLATFORM} -DSUBTYPE=asic -DCMAKE_INSTALL_PREFIX=../install -DDEBUG=off \
     -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER} \
     -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER} \
-    -DDISABLE_BMCV_DOC=off \
+    -DDISABLE_BMCV_DOC=on \
     -DCHIP_NAME=bm1688 \
-    -DCMAKE_BUILD_TYPE=Release \
     ..
 
 cmake --build . --target all -- -j`nproc`
